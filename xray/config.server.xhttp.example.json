@@ -33,7 +33,6 @@
           ],
           "privateKey": "ЗАМЕНИТЕ-PRIVATE-KEY",
           "shortIds": [
-            "",
             "a1b2c3d4"
           ],
           "maxTimeDiff": 60000,

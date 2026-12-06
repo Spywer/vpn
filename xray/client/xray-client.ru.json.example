@@ -46,7 +46,7 @@
         "realitySettings": {
           "show": false,
           "fingerprint": "chrome",
-          "serverName": "www.microsoft.com",
+          "serverName": "www.apple.com",
           "publicKey": "YOUR_PUBLIC_KEY",
           "shortId": "YOUR_SHORT_ID",
           "spiderX": "/"

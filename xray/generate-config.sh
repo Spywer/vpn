@@ -14,6 +14,56 @@ source "${SCRIPT_DIR}/lib/reality-keys.sh"
 # shellcheck source=lib/nginx-reality.sh
 source "${SCRIPT_DIR}/lib/nginx-reality.sh"
 
+# Неблокирующая проверка маскировки Reality (timeout 5с). Не роняет генерацию.
+check_reality_dest() {
+  local dest="$1"
+  local host="${dest%%:*}"
+  local port="${dest##*:}"
+  local out rc=1
+  [[ "${port}" == "${host}" ]] && port="443"
+  out="$(mktemp)"
+
+  echo "Проверка dest ${host}:${port} (до 5с)..."
+  if command -v timeout >/dev/null 2>&1; then
+    if timeout 5 xray tls ping "${host}" "${port}" >"${out}" 2>&1; then
+      echo "  dest OK (xray tls ping)."
+      rm -f "${out}"
+      return 0
+    fi
+    if timeout 5 openssl s_client -connect "${host}:${port}" -servername "${host}" -tls1_3 </dev/null >"${out}" 2>&1; then
+      rc=0
+    fi
+  else
+    if openssl s_client -connect "${host}:${port}" -servername "${host}" -tls1_3 </dev/null >"${out}" 2>&1; then
+      rc=0
+    fi
+  fi
+
+  if [[ "${rc}" -eq 0 ]]; then
+    if grep -qiE 'Protocol[[:space:]]*:[[:space:]]*TLSv1\.3|ALPN protocol: h2' "${out}"; then
+      echo "  dest OK (TLS1.3/openssl)."
+    else
+      echo "  Внимание: ${host} ответил, но TLS1.3/h2 не подтверждены. Reality может быть нестабилен."
+    fi
+    rm -f "${out}"
+    return 0
+  fi
+
+  echo "  Внимание: dest ${host}:${port} не проверен (таймаут/сеть)."
+  echo "  Конфиг всё равно будет создан. Проверьте позже: xray tls ping ${host} ${port}"
+  rm -f "${out}"
+  return 0
+}
+
+warn_microsoft_dest() {
+  local dest="$1"
+  if [[ "${dest}" == *microsoft.com* ]]; then
+    echo ""
+    echo "Внимание: ${dest} на Xray ≤26.3.x часто ломает Reality (сертификат >8192 байт)."
+    echo "Рекомендуется www.apple.com или обновить ядро: sudo bash update-xray.sh"
+  fi
+}
+
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Запустите от root: sudo bash generate-config.sh"
   exit 1
@@ -32,18 +82,52 @@ read -rp "Профиль [ru]: " PROFILE
 PROFILE="${PROFILE:-ru}"
 
 echo ""
-echo "Транспорт:"
-echo "  1) tcp   — VLESS + Reality + Vision (классический)"
-echo "  2) xhttp — VLESS + Reality + XHTTP (без flow)"
-read -rp "Выбор [1]: " TRANSPORT_CHOICE
-TRANSPORT_CHOICE="${TRANSPORT_CHOICE:-1}"
-case "${TRANSPORT_CHOICE}" in
-  2|xhttp|XHTTP) NETWORK="xhttp" ;;
-  *) NETWORK="tcp" ;;
-esac
+echo "Транспорт (на мобильных: XHTTP/Reality, XHTTP/TLS, gRPC/Reality;"
+echo "VLESS/TCP/TLS не работает; TCP+Vision — Fragment или мост):"
+if [[ "${PROFILE}" == "ru" ]]; then
+  echo "  1) xhttp — рекомендуется для смартфона"
+  echo "  2) grpc  — смартфон"
+  echo "  3) tcp   — ПК (Reality + Vision)"
+  read -rp "Выбор [1]: " TRANSPORT_CHOICE
+  TRANSPORT_CHOICE="${TRANSPORT_CHOICE:-1}"
+  case "${TRANSPORT_CHOICE}" in
+    2|grpc|GRPC) NETWORK="grpc" ;;
+    3|tcp|TCP) NETWORK="tcp" ;;
+    *) NETWORK="xhttp" ;;
+  esac
+else
+  echo "  1) tcp"
+  echo "  2) xhttp"
+  echo "  3) grpc"
+  read -rp "Выбор [1]: " TRANSPORT_CHOICE
+  TRANSPORT_CHOICE="${TRANSPORT_CHOICE:-1}"
+  case "${TRANSPORT_CHOICE}" in
+    2|xhttp|XHTTP) NETWORK="xhttp" ;;
+    3|grpc|GRPC) NETWORK="grpc" ;;
+    *) NETWORK="tcp" ;;
+  esac
+fi
+
+SECURITY="reality"
+if [[ "${NETWORK}" == "xhttp" || "${NETWORK}" == "grpc" ]]; then
+  echo ""
+  echo "Шифрование / маскировка:"
+  echo "  1) reality — без своего домена (SNI чужого сайта)"
+  echo "  2) tls     — свой домен + сертификат (Let's Encrypt)"
+  read -rp "Выбор [1]: " SEC_CHOICE
+  SEC_CHOICE="${SEC_CHOICE:-1}"
+  case "${SEC_CHOICE}" in
+    2|tls|TLS) SECURITY="tls" ;;
+    *) SECURITY="reality" ;;
+  esac
+else
+  echo "Для tcp используется только Reality (TCP/TLS на мобильном обычно не работает)."
+  SECURITY="reality"
+fi
 
 XHTTP_PATH=""
 XHTTP_MODE="auto"
+GRPC_SERVICE_NAME=""
 FLOW="xtls-rprx-vision"
 if [[ "${NETWORK}" == "xhttp" ]]; then
   FLOW=""
@@ -60,6 +144,13 @@ if [[ "${NETWORK}" == "xhttp" ]]; then
       XHTTP_MODE="auto"
       ;;
   esac
+elif [[ "${NETWORK}" == "grpc" ]]; then
+  FLOW=""
+  DEFAULT_SVC="grpc$(openssl rand -hex 4)"
+  read -rp "gRPC serviceName [${DEFAULT_SVC}]: " GRPC_SERVICE_NAME
+  GRPC_SERVICE_NAME="${GRPC_SERVICE_NAME:-${DEFAULT_SVC}}"
+  GRPC_SERVICE_NAME="${GRPC_SERVICE_NAME#/}"
+  [[ -n "${GRPC_SERVICE_NAME}" ]] || GRPC_SERVICE_NAME="${DEFAULT_SVC}"
 fi
 
 load_nginx_install_env
@@ -80,74 +171,122 @@ if [[ -z "${CLIENT_UUID}" ]]; then
   CLIENT_UUID="$(uuidgen | tr '[:upper:]' '[:lower:]')"
 fi
 
-echo ""
-if [[ "${PROFILE}" == "ru" ]]; then
-  echo "SNI/dest из whitelist (сайты доступны в РФ, не ассоциированы с VPN):"
-  echo "  1) www.apple.com:443          (рекомендуется)"
-  echo "  2) www.bing.com:443"
-  echo "  3) update.microsoft.com:443"
-  echo "  4) www.microsoft.com:443"
-  echo "  5) gateway.icloud.com:443"
-  echo "  6) www.samsung.com:443"
-  echo "  7) Свой (проверьте доступность из РФ)"
-  read -rp "Выбор [1]: " DEST_CHOICE
-  DEST_CHOICE="${DEST_CHOICE:-1}"
-
-  case "${DEST_CHOICE}" in
-    1) DEST="www.apple.com:443"; SNI="www.apple.com"; EXTRA_SNIS='"apple.com"' ;;
-    2) DEST="www.bing.com:443"; SNI="www.bing.com"; EXTRA_SNIS="" ;;
-    3) DEST="update.microsoft.com:443"; SNI="update.microsoft.com"; EXTRA_SNIS="" ;;
-    4) DEST="www.microsoft.com:443"; SNI="www.microsoft.com"; EXTRA_SNIS='"microsoft.com"' ;;
-    5) DEST="gateway.icloud.com:443"; SNI="gateway.icloud.com"; EXTRA_SNIS="" ;;
-    6) DEST="www.samsung.com:443"; SNI="www.samsung.com"; EXTRA_SNIS="" ;;
-    7)
-      read -rp "dest (host:443): " DEST
-      SNI="${DEST%%:*}"
-      EXTRA_SNIS=""
-      ;;
-    *) DEST="www.apple.com:443"; SNI="www.apple.com"; EXTRA_SNIS='"apple.com"' ;;
-  esac
-
-  # Пустой shortId + случайный — повышает совместимость с разными клиентами
-  SHORT_ID="$(openssl rand -hex 4)"
-  SHORT_IDS_JSON="\"\", \"${SHORT_ID}\""
-  SPIDER_X="/"
-  FINGERPRINT="chrome"
-else
-  echo "Выберите сайт-маскировку (SNI / dest):"
-  echo "  1) www.apple.com:443"
-  echo "  2) www.cloudflare.com:443"
-  echo "  3) www.microsoft.com:443"
-  echo "  4) www.samsung.com:443"
-  echo "  5) Свой"
-  read -rp "Выбор [1]: " DEST_CHOICE
-  DEST_CHOICE="${DEST_CHOICE:-1}"
-
-  case "${DEST_CHOICE}" in
-    1) DEST="www.apple.com:443"; SNI="www.apple.com"; EXTRA_SNIS="" ;;
-    2) DEST="www.cloudflare.com:443"; SNI="www.cloudflare.com"; EXTRA_SNIS="" ;;
-    3) DEST="www.microsoft.com:443"; SNI="www.microsoft.com"; EXTRA_SNIS="" ;;
-    4) DEST="www.samsung.com:443"; SNI="www.samsung.com"; EXTRA_SNIS="" ;;
-    5)
-      read -rp "dest (host:443): " DEST
-      SNI="${DEST%%:*}"
-      EXTRA_SNIS=""
-      ;;
-    *) DEST="www.apple.com:443"; SNI="www.apple.com"; EXTRA_SNIS="" ;;
-  esac
-
-  SHORT_ID="$(openssl rand -hex 8)"
-  SHORT_IDS_JSON="\"${SHORT_ID}\""
-  SPIDER_X=""
-  FINGERPRINT="chrome"
-fi
-
-echo "Генерация ключей Reality..."
-parse_reality_keys
-echo "Private key: ${PRIVATE_KEY:0:12}..."
-echo "Public key:  ${PUBLIC_KEY:0:12}..."
+DEST=""
+SNI=""
+EXTRA_SNIS=""
+SHORT_ID=""
+SHORT_IDS_JSON='""'
+SPIDER_X="/"
+FINGERPRINT="chrome"
+PRIVATE_KEY=""
+PUBLIC_KEY=""
+TLS_DOMAIN=""
+CERT_FILE=""
+KEY_FILE=""
+CLIENT_ADDRESS=""
 
 SERVER_IP="$(curl -4 -fsS ifconfig.me 2>/dev/null || curl -4 -fsS icanhazip.com 2>/dev/null || hostname -I | awk '{print $1}')"
+
+if [[ "${SECURITY}" == "tls" ]]; then
+  echo ""
+  echo "TLS: нужен домен с A-записью на этот VPS."
+  if [[ "${NGINX_MODE}" == "1" && -n "${WEB_DOMAIN:-}" ]]; then
+    echo "Сайт уже на ${WEB_DOMAIN}. Для VPN лучше отдельный поддомен (например vpn.${WEB_DOMAIN})."
+  fi
+  read -rp "Домен для VPN TLS: " TLS_DOMAIN
+  if [[ ! "${TLS_DOMAIN}" =~ ^[A-Za-z0-9_]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9_])?(\.[A-Za-z0-9_]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9_])?)+$ ]]; then
+    echo "Некорректный домен: ${TLS_DOMAIN}"
+    exit 1
+  fi
+  SNI="${TLS_DOMAIN}"
+  CLIENT_ADDRESS="${TLS_DOMAIN}"
+  CERT_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/fullchain.pem"
+  KEY_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/privkey.pem"
+  read -rp "Путь к fullchain [${CERT_FILE}]: " CERT_IN
+  CERT_FILE="${CERT_IN:-${CERT_FILE}}"
+  read -rp "Путь к privkey [${KEY_FILE}]: " KEY_IN
+  KEY_FILE="${KEY_IN:-${KEY_FILE}}"
+
+  if [[ ! -f "${CERT_FILE}" || ! -f "${KEY_FILE}" ]]; then
+    read -rp "Сертификатов нет. Получить через certbot (webroot /var/www/html)? [Y/n]: " CB
+    CB="${CB:-y}"
+    if [[ "${CB}" =~ ^[Yy]$ ]]; then
+      apt-get install -y certbot
+      mkdir -p /var/www/html
+      if ! certbot certonly --webroot -w /var/www/html -d "${TLS_DOMAIN}" \
+        --non-interactive --agree-tos --register-unsafely-without-email; then
+        echo "Certbot не выдал сертификат. Положите файлы вручную и перезапустите generate-config.sh"
+        exit 1
+      fi
+      CERT_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/fullchain.pem"
+      KEY_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/privkey.pem"
+    else
+      echo "Нужны ${CERT_FILE} и ${KEY_FILE}"
+      exit 1
+    fi
+  fi
+else
+  echo ""
+  if [[ "${PROFILE}" == "ru" ]]; then
+    echo "SNI/dest из whitelist (сайты доступны в РФ):"
+    echo "  1) www.apple.com:443          (рекомендуется)"
+    echo "  2) www.bing.com:443"
+    echo "  3) gateway.icloud.com:443"
+    echo "  4) www.samsung.com:443"
+    echo "  5) update.microsoft.com:443   (осторожно на старом Xray)"
+    echo "  6) www.microsoft.com:443      (не рекомендуется ≤26.3.x)"
+    echo "  7) Свой"
+    read -rp "Выбор [1]: " DEST_CHOICE
+    DEST_CHOICE="${DEST_CHOICE:-1}"
+    case "${DEST_CHOICE}" in
+      1) DEST="www.apple.com:443"; SNI="www.apple.com"; EXTRA_SNIS='"apple.com"' ;;
+      2) DEST="www.bing.com:443"; SNI="www.bing.com"; EXTRA_SNIS="" ;;
+      3) DEST="gateway.icloud.com:443"; SNI="gateway.icloud.com"; EXTRA_SNIS="" ;;
+      4) DEST="www.samsung.com:443"; SNI="www.samsung.com"; EXTRA_SNIS="" ;;
+      5) DEST="update.microsoft.com:443"; SNI="update.microsoft.com"; EXTRA_SNIS="" ;;
+      6) DEST="www.microsoft.com:443"; SNI="www.microsoft.com"; EXTRA_SNIS='"microsoft.com"' ;;
+      7)
+        read -rp "dest (host:443): " DEST
+        SNI="${DEST%%:*}"
+        EXTRA_SNIS=""
+        ;;
+      *) DEST="www.apple.com:443"; SNI="www.apple.com"; EXTRA_SNIS='"apple.com"' ;;
+    esac
+    SHORT_ID="$(openssl rand -hex 4)"
+  else
+    echo "Выберите сайт-маскировку (SNI / dest):"
+    echo "  1) www.apple.com:443"
+    echo "  2) www.cloudflare.com:443"
+    echo "  3) www.samsung.com:443"
+    echo "  4) www.microsoft.com:443"
+    echo "  5) Свой"
+    read -rp "Выбор [1]: " DEST_CHOICE
+    DEST_CHOICE="${DEST_CHOICE:-1}"
+    case "${DEST_CHOICE}" in
+      1) DEST="www.apple.com:443"; SNI="www.apple.com"; EXTRA_SNIS="" ;;
+      2) DEST="www.cloudflare.com:443"; SNI="www.cloudflare.com"; EXTRA_SNIS="" ;;
+      3) DEST="www.samsung.com:443"; SNI="www.samsung.com"; EXTRA_SNIS="" ;;
+      4) DEST="www.microsoft.com:443"; SNI="www.microsoft.com"; EXTRA_SNIS="" ;;
+      5)
+        read -rp "dest (host:443): " DEST
+        SNI="${DEST%%:*}"
+        EXTRA_SNIS=""
+        ;;
+      *) DEST="www.apple.com:443"; SNI="www.apple.com"; EXTRA_SNIS="" ;;
+    esac
+    SHORT_ID="$(openssl rand -hex 8)"
+  fi
+  SHORT_IDS_JSON="\"${SHORT_ID}\""
+  CLIENT_ADDRESS="${SERVER_IP}"
+
+  warn_microsoft_dest "${DEST}"
+  check_reality_dest "${DEST}"
+
+  echo "Генерация ключей Reality..."
+  parse_reality_keys
+  echo "Private key: ${PRIVATE_KEY:0:12}..."
+  echo "Public key:  ${PUBLIC_KEY:0:12}..."
+fi
 
 mkdir -p "${CONFIG_DIR}"
 
@@ -173,6 +312,21 @@ EOF
           }
 EOF
 )"
+elif [[ "${NETWORK}" == "grpc" ]]; then
+  STREAM_NETWORK_JSON="$(cat <<EOF
+        "network": "grpc",
+        "grpcSettings": {
+          "serviceName": "${GRPC_SERVICE_NAME}"
+        },
+EOF
+)"
+  CLIENT_JSON="$(cat <<EOF
+          {
+            "id": "${CLIENT_UUID}",
+            "flow": ""
+          }
+EOF
+)"
 else
   STREAM_NETWORK_JSON="$(cat <<EOF
         "network": "tcp",
@@ -183,6 +337,41 @@ EOF
             "id": "${CLIENT_UUID}",
             "flow": "xtls-rprx-vision"
           }
+EOF
+)"
+fi
+
+if [[ "${SECURITY}" == "tls" ]]; then
+  SECURITY_JSON="$(cat <<EOF
+        "security": "tls",
+        "tlsSettings": {
+          "certificates": [
+            {
+              "certificateFile": "${CERT_FILE}",
+              "keyFile": "${KEY_FILE}"
+            }
+          ],
+          "alpn": ["h2", "http/1.1"]
+        }
+EOF
+)"
+else
+  SECURITY_JSON="$(cat <<EOF
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "${DEST}",
+          "xver": 0,
+          "serverNames": [
+            ${SERVER_NAMES}
+          ],
+          "privateKey": "${PRIVATE_KEY}",
+          "shortIds": [
+            ${SHORT_IDS_JSON}
+          ],
+          "maxTimeDiff": 60000,
+          "spiderX": "${SPIDER_X:-/}"
+        }
 EOF
 )"
 fi
@@ -205,21 +394,7 @@ ${CLIENT_JSON}
       },
       "streamSettings": {
 ${STREAM_NETWORK_JSON}
-        "security": "reality",
-        "realitySettings": {
-          "show": false,
-          "dest": "${DEST}",
-          "xver": 0,
-          "serverNames": [
-            ${SERVER_NAMES}
-          ],
-          "privateKey": "${PRIVATE_KEY}",
-          "shortIds": [
-            ${SHORT_IDS_JSON}
-          ],
-          "maxTimeDiff": 60000,
-          "spiderX": "${SPIDER_X:-/}"
-        }
+${SECURITY_JSON}
       },
       "sniffing": {
         "enabled": true,
@@ -247,6 +422,7 @@ EOF
 cat > "${ENV_FILE}" <<EOF
 PROFILE=${PROFILE}
 SERVER_IP=${SERVER_IP}
+CLIENT_ADDRESS=${CLIENT_ADDRESS}
 PORT=${PORT}
 NGINX_MODE=${NGINX_MODE}
 PUBLIC_PORT=${PORT}
@@ -255,12 +431,17 @@ UUID=${CLIENT_UUID}
 PUBLIC_KEY=${PUBLIC_KEY}
 SHORT_ID=${SHORT_ID}
 SNI=${SNI}
+SECURITY=${SECURITY}
 NETWORK=${NETWORK}
 FLOW=${FLOW}
 FINGERPRINT=${FINGERPRINT}
 SPIDER_X=${SPIDER_X}
 XHTTP_PATH=${XHTTP_PATH}
 XHTTP_MODE=${XHTTP_MODE}
+GRPC_SERVICE_NAME=${GRPC_SERVICE_NAME}
+TLS_DOMAIN=${TLS_DOMAIN}
+CERT_FILE=${CERT_FILE}
+KEY_FILE=${KEY_FILE}
 EOF
 
 chmod 640 "${CONFIG_FILE}"
@@ -277,7 +458,7 @@ fi
 
 if [[ "${NGINX_MODE}" == "1" ]]; then
   sni_args=("${SNI}")
-  if [[ -n "${EXTRA_SNIS}" ]]; then
+  if [[ "${SECURITY}" == "reality" && -n "${EXTRA_SNIS}" ]]; then
     extra_host="${EXTRA_SNIS//\"/}"
     sni_args+=("${extra_host}")
   fi
@@ -301,27 +482,45 @@ systemctl --no-pager --full status xray || true
 
 SPX_ENC="$(printf '%s' "${SPIDER_X:-/}" | sed 's|/|%2F|g')"
 PATH_ENC="$(printf '%s' "${XHTTP_PATH}" | sed 's|/|%2F|g')"
-if [[ "${NETWORK}" == "xhttp" ]]; then
-  VLESS_URI="vless://${CLIENT_UUID}@${SERVER_IP}:${PORT}?encryption=none&security=reality&sni=${SNI}&fp=${FINGERPRINT}&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&spx=${SPX_ENC}&type=xhttp&path=${PATH_ENC}&mode=${XHTTP_MODE}#VLESS-XHTTP-Reality"
+TAG_NAME="VLESS-${NETWORK}-${SECURITY}"
+if [[ "${SECURITY}" == "tls" ]]; then
+  if [[ "${NETWORK}" == "xhttp" ]]; then
+    VLESS_URI="vless://${CLIENT_UUID}@${CLIENT_ADDRESS}:${PORT}?encryption=none&security=tls&sni=${SNI}&fp=${FINGERPRINT}&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${PATH_ENC}&mode=${XHTTP_MODE}#${TAG_NAME}"
+  elif [[ "${NETWORK}" == "grpc" ]]; then
+    VLESS_URI="vless://${CLIENT_UUID}@${CLIENT_ADDRESS}:${PORT}?encryption=none&security=tls&sni=${SNI}&fp=${FINGERPRINT}&alpn=h2&type=grpc&serviceName=${GRPC_SERVICE_NAME}&mode=multi#${TAG_NAME}"
+  fi
+elif [[ "${NETWORK}" == "xhttp" ]]; then
+  VLESS_URI="vless://${CLIENT_UUID}@${CLIENT_ADDRESS}:${PORT}?encryption=none&security=reality&sni=${SNI}&fp=${FINGERPRINT}&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&spx=${SPX_ENC}&type=xhttp&path=${PATH_ENC}&mode=${XHTTP_MODE}#${TAG_NAME}"
+elif [[ "${NETWORK}" == "grpc" ]]; then
+  VLESS_URI="vless://${CLIENT_UUID}@${CLIENT_ADDRESS}:${PORT}?encryption=none&security=reality&sni=${SNI}&fp=${FINGERPRINT}&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&spx=${SPX_ENC}&type=grpc&serviceName=${GRPC_SERVICE_NAME}&mode=multi#${TAG_NAME}"
 else
-  VLESS_URI="vless://${CLIENT_UUID}@${SERVER_IP}:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=${FINGERPRINT}&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&spx=${SPX_ENC}&type=tcp#VLESS-Reality"
+  VLESS_URI="vless://${CLIENT_UUID}@${CLIENT_ADDRESS}:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=${FINGERPRINT}&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&spx=${SPX_ENC}&type=tcp#${TAG_NAME}"
 fi
 
 echo ""
 echo "=========================================="
 echo " Сервер настроен (профиль: ${PROFILE})"
 echo "=========================================="
+echo "Address:     ${CLIENT_ADDRESS}"
 echo "IP:          ${SERVER_IP}"
 echo "Port:        ${PORT}"
 echo "UUID:        ${CLIENT_UUID}"
-echo "Public key:  ${PUBLIC_KEY}"
-echo "Short ID:    ${SHORT_ID}  (также поддерживается пустой)"
-echo "SNI:         ${SNI}"
+echo "Security:    ${SECURITY}"
 echo "Network:     ${NETWORK}"
+echo "SNI:         ${SNI}"
+if [[ "${SECURITY}" == "reality" ]]; then
+  echo "Public key:  ${PUBLIC_KEY}"
+  echo "Short ID:    ${SHORT_ID}"
+else
+  echo "Cert:        ${CERT_FILE}"
+fi
 if [[ "${NETWORK}" == "xhttp" ]]; then
   echo "XHTTP path:  ${XHTTP_PATH}"
   echo "XHTTP mode:  ${XHTTP_MODE}"
-  echo "Flow:        (пусто, для XHTTP не нужен)"
+  echo "Flow:        (пусто)"
+elif [[ "${NETWORK}" == "grpc" ]]; then
+  echo "gRPC service: ${GRPC_SERVICE_NAME}"
+  echo "Flow:        (пусто)"
 else
   echo "Flow:        xtls-rprx-vision"
 fi
@@ -331,9 +530,16 @@ echo "Клиентская ссылка (v2rayN / Nekoray / Hiddify):"
 echo "${VLESS_URI}"
 echo ""
 echo "Параметры: ${ENV_FILE}"
+if [[ "${SECURITY}" == "reality" ]]; then
+  echo "Внимание: shortId сменился — переимпортируйте ссылки у всех клиентов."
+fi
+echo "Держите ядро актуальным: sudo bash update-xray.sh"
 echo ""
 if [[ "${NGINX_MODE}" == "1" ]]; then
   echo "Nginx: 443/tcp. Сайт ${WEB_DOMAIN} → ${WEB_BACKEND}. Xray ${LISTEN_ADDR}:${LISTEN_PORT}."
+  if [[ "${SECURITY}" == "tls" ]]; then
+    echo "SNI ${SNI} уходит в Xray (TLS). Не используйте тот же домен для сайта."
+  fi
 else
   echo "Откройте порт ${PORT}/tcp в ufw и панели VPS."
 fi
@@ -343,16 +549,27 @@ if [[ "${PROFILE}" == "ru" ]]; then
   echo "=========================================="
   echo " Рекомендации для клиентов из РФ"
   echo "=========================================="
-  if [[ "${NETWORK}" == "tcp" ]]; then
-    echo "1. В v2rayN включите: Параметры → Fragment → tlshello"
-    echo "   (length 100-200, interval 10-20) — обход лимита ~16 KB на TCP."
-  else
-    echo "1. Для XHTTP Fragment обычно не нужен; проверьте mode=auto."
-  fi
-  echo "2. Используйте TUN Mode, fingerprint chrome."
-  echo "3. Избегайте VPS у Hetzner/DO/OVH — часто в «чёрных» списках."
-  echo "   Лучше: Турция, Казахстан, Финляндия, менее известные DC."
-  echo "4. Если мобильный интернет «замирает» после 15-20 KB —"
-  echo "   нужен мост: RU VPS → ваш зарубежный сервер (см. vpn/xray/bridge-ru.md)."
-  echo "5. Проверьте лимит провайдера: https://hyperion-cs.github.io/dpi-checkers/ru/tcp-16-20/"
+  case "${NETWORK}/${SECURITY}" in
+    tcp/*)
+      echo "1. На смартфоне TCP часто режется. Лучше xhttp+reality или xhttp+tls."
+      echo "   Если оставляете tcp: Fragment → tlshello (100-200 / 10-20)."
+      ;;
+    */tls)
+      echo "1. ${NETWORK}+TLS — адрес в клиенте: домен ${CLIENT_ADDRESS}, SNI=${SNI}."
+      echo "   Fragment/Vision не включать."
+      ;;
+    grpc/*)
+      echo "1. gRPC+Reality — рабочий вариант для смартфона."
+      echo "   Fragment/Vision не включать; serviceName только из ссылки."
+      ;;
+    *)
+      echo "1. xhttp+Reality — нормальный выбор для мобильного."
+      echo "   Fragment не включать; flow пустой; path/mode только из ссылки."
+      ;;
+  esac
+  echo "2. TUN Mode + fingerprint chrome. IP ${SERVER_IP} (и домен VPN) → direct."
+  echo "3. Не работает на мобильном: VLESS/TCP/TLS. Рабочие: XHTTP/Reality, XHTTP/TLS, gRPC/Reality."
+  echo "4. Избегайте VPS у Hetzner/DO/OVH. Лучше: TR/KZ/FI и менее известные DC."
+  echo "5. Если всё равно «замирает» — мост: bridge-ru.md"
+  echo "6. DPI-тест: https://hyperion-cs.github.io/dpi-checkers/ru/tcp-16-20/"
 fi

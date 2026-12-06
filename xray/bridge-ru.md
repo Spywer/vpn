@@ -10,23 +10,31 @@
 ТСПУ обычно не режет трафик между клиентом и российским IP так агрессивно.
 
 ```
-[Вы, Windows] --VLESS-Reality--> [VPS RU] --VLESS-Reality--> [VPS EU/US]
+[Вы, Windows] --VLESS-Reality--> [VPS RU] --VLESS-Reality--> [VPS EU]
 ```
+
+## Чеклист (обязательно)
+
+1. На **мосте** и на **зарубежном** узле — **разные** Reality-ключи (`privateKey` / publicKey / shortId). Не копировать одну пару на оба сервера.
+2. Клиент в v2rayN подключается **только к IP моста (RU)**, не к EU напрямую.
+3. В routing клиента: IP моста → **direct** (иначе TUN зациклит туннель).
+4. dest/SNI маскировки — `www.apple.com` (не `www.microsoft.com` на Xray ≤26.3.x).
+5. После смены ключей/sid — переимпорт ссылок у всех клиентов.
 
 ## 1. Зарубежный сервер (уже есть)
 
-Запустите `generate-config.sh` с профилем `ru`, порт 443.
+`generate-config.sh` с профилем `ru`, порт 443, dest apple.
+Сохраните UUID, public key, shortId, SNI, network (tcp или xhttp) — они пойдут в **outbound** моста.
 
 ## 2. Российский VPS (мост)
 
-Минимальный тариф (1 vCPU, 512 MB), любой провайдер с IP в РФ.
+Минимальный тариф (1 vCPU, 512 MB), IP в РФ (Timeweb, Selectel, VDSina).
 
-На мосте установите Xray и создайте **два** inbound:
+На мосте: отдельный `xray x25519` → свои ключи. Inbound для клиентов + outbound на EU.
 
-- **inbound A** — для клиентов (слушает 443, свои ключи Reality)
-- **outbound** — VLESS к зарубежному серверу
+### Пример: tcp + Reality на обоих hops
 
-Пример фрагмента `/usr/local/etc/xray/config.json` на мосте:
+`/usr/local/etc/xray/config.json` на мосте:
 
 ```json
 {
@@ -43,10 +51,10 @@
         "network": "tcp",
         "security": "reality",
         "realitySettings": {
-          "dest": "www.microsoft.com:443",
-          "serverNames": ["www.microsoft.com"],
-          "privateKey": "КЛЮЧ-МОСТА",
-          "shortIds": ["", "abcd1234"]
+          "dest": "www.apple.com:443",
+          "serverNames": ["www.apple.com", "apple.com"],
+          "privateKey": "PRIVATE-KEY-МОСТА",
+          "shortIds": ["abcd1234"]
         }
       },
       "tag": "from-clients"
@@ -67,7 +75,7 @@
         "security": "reality",
         "realitySettings": {
           "fingerprint": "chrome",
-          "serverName": "www.microsoft.com",
+          "serverName": "www.apple.com",
           "publicKey": "PUBLIC-KEY-ЗАРУБЕЖНОГО",
           "shortId": "SHORT-ID-ЗАРУБЕЖНОГО",
           "spiderX": "/"
@@ -85,20 +93,32 @@
 }
 ```
 
+### Вариант: xhttp на зарубежном hop
+
+Если EU настроен с `network: xhttp`, outbound моста:
+
+- `flow` у пользователя outbound — **пустая строка** (не Vision)
+- `streamSettings.network` = `xhttp`
+- `xhttpSettings.path` / `mode` — как на EU (`auto` и path из `client.env`)
+
+Inbound моста для клиентов можно оставить tcp+Vision или тоже xhttp — главное не смешивать Vision с xhttp на одном hop.
+
 ## 3. Клиент (Windows)
 
-Подключайтесь к **IP моста (RU)**, не к зарубежному напрямую.
-Параметры Reality — от моста (ключи/SNI из inbound A).
+1. Импорт ссылки **моста** (ключи/SNI inbound A).
+2. Адрес = IP RU, не EU.
+3. TUN: IP моста → direct.
+4. Fragment — только если inbound моста **tcp**; на xhttp не включать Fragment и не ставить Vision.
 
 ## 4. Выбор VPS
 
 | Роль | Рекомендация |
 |------|----------------|
-| Зарубежный | Не Hetzner/DO/OVH если возможно; Турция, KZ, FI, AE |
-| Мост RU | Любой недорогой RU VPS (Timeweb, Selectel, VDSina) |
+| Зарубежный | Не Hetzner/DO/OVH если режут ASN; Турция, KZ, FI, AE |
+| Мост RU | Недорогой RU VPS |
 
 ## 5. Проверка лимита провайдера
 
-Отключите VPN и откройте: https://hyperion-cs.github.io/dpi-checkers/ru/tcp-16-20/
+Отключите VPN: https://hyperion-cs.github.io/dpi-checkers/ru/tcp-16-20/
 
-Если тест красный — мост или Fragment в клиенте обязательны.
+Если тест красный — мост или Fragment (tcp) обязательны.

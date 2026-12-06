@@ -45,28 +45,42 @@ load_server_env() {
   else
     PORT="$(jq -r '.inbounds[] | select(.protocol == "vless") | .port' "${CONFIG_FILE}" | head -1)"
   fi
-  SNI="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.realitySettings.serverNames[0]' "${CONFIG_FILE}")"
-  SHORT_ID="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.realitySettings.shortIds[] | select(. != "")' "${CONFIG_FILE}" | head -1)"
+  SECURITY="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.security // "reality"' "${CONFIG_FILE}" | head -1)"
+  SECURITY="${SECURITY:-reality}"
   NETWORK="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.network // "tcp"' "${CONFIG_FILE}" | head -1)"
   NETWORK="${NETWORK:-tcp}"
+  if [[ "${SECURITY}" == "tls" ]]; then
+    SNI="${SNI:-${TLS_DOMAIN:-${CLIENT_ADDRESS:-}}}"
+    if [[ -z "${SNI}" ]]; then
+      SNI="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.tlsSettings.serverName // empty' "${CONFIG_FILE}" | head -1)"
+    fi
+    CLIENT_ADDRESS="${CLIENT_ADDRESS:-${TLS_DOMAIN:-${SNI:-${SERVER_IP}}}}"
+  else
+    SNI="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.realitySettings.serverNames[0]' "${CONFIG_FILE}")"
+    SHORT_ID="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.realitySettings.shortIds[] | select(. != "")' "${CONFIG_FILE}" | head -1)"
+    if [[ -z "${SHORT_ID}" || "${SHORT_ID}" == "null" ]]; then
+      echo "Внимание: в конфиге нет непустого shortId — перегенерируйте generate-config.sh." >&2
+    fi
+    CLIENT_ADDRESS="${CLIENT_ADDRESS:-${SERVER_IP}}"
+    if [[ -z "${PUBLIC_KEY:-}" ]]; then
+      local private_key derived
+      private_key="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.realitySettings.privateKey' "${CONFIG_FILE}")"
+      if [[ -n "${private_key}" && "${private_key}" != "null" && "${private_key}" != "" ]]; then
+        derived="$(xray x25519 -i "${private_key}" 2>&1 || true)"
+        PUBLIC_KEY="$(printf '%s\n' "${derived}" | awk -F':' '/Password|Public key/ {sub(/^[^:]*:[[:space:]]*/,""); gsub(/^[ \t]+|[ \t]+$/,""); print; exit}')"
+      fi
+    fi
+  fi
   XHTTP_PATH="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.xhttpSettings.path // empty' "${CONFIG_FILE}" | head -1)"
   XHTTP_MODE="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.xhttpSettings.mode // "auto"' "${CONFIG_FILE}" | head -1)"
   XHTTP_MODE="${XHTTP_MODE:-auto}"
+  GRPC_SERVICE_NAME="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.grpcSettings.serviceName // empty' "${CONFIG_FILE}" | head -1)"
   FINGERPRINT="${FINGERPRINT:-chrome}"
   SPIDER_X="${SPIDER_X:-/}"
-  if [[ "${NETWORK}" == "xhttp" ]]; then
+  if [[ "${NETWORK}" == "xhttp" || "${NETWORK}" == "grpc" ]]; then
     FLOW=""
   else
     FLOW="${FLOW:-xtls-rprx-vision}"
-  fi
-
-  if [[ -z "${PUBLIC_KEY:-}" ]]; then
-    local private_key derived
-    private_key="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.realitySettings.privateKey' "${CONFIG_FILE}")"
-    if [[ -n "${private_key}" && "${private_key}" != "null" && "${private_key}" != "" ]]; then
-      derived="$(xray x25519 -i "${private_key}" 2>&1 || true)"
-      PUBLIC_KEY="$(printf '%s\n' "${derived}" | awk -F':' '/Password|Public key/ {sub(/^[^:]*:[[:space:]]*/,""); gsub(/^[ \t]+|[ \t]+$/,""); print; exit}')"
-    fi
   fi
 }
 
@@ -76,13 +90,23 @@ build_vless_uri() {
   local tag spx_enc path_enc
   tag="$(echo "${name}" | sed 's/ /_/g')"
   spx_enc="$(printf '%s' "${SPIDER_X:-/}" | sed 's|/|%2F|g')"
-  if [[ "${NETWORK}" == "xhttp" ]]; then
+  if [[ "${SECURITY}" == "tls" && "${NETWORK}" == "xhttp" ]]; then
+    path_enc="$(printf '%s' "${XHTTP_PATH:-/}" | sed 's|/|%2F|g')"
+    printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=%s&alpn=h2%%2Chttp%%2F1.1&type=xhttp&path=%s&mode=%s#%s' \
+      "${uuid}" "${CLIENT_ADDRESS}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${path_enc}" "${XHTTP_MODE}" "${tag}"
+  elif [[ "${SECURITY}" == "tls" && "${NETWORK}" == "grpc" ]]; then
+    printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=%s&alpn=h2&type=grpc&serviceName=%s&mode=multi#%s' \
+      "${uuid}" "${CLIENT_ADDRESS}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${GRPC_SERVICE_NAME}" "${tag}"
+  elif [[ "${NETWORK}" == "xhttp" ]]; then
     path_enc="$(printf '%s' "${XHTTP_PATH:-/}" | sed 's|/|%2F|g')"
     printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=%s&pbk=%s&sid=%s&spx=%s&type=xhttp&path=%s&mode=%s#%s' \
-      "${uuid}" "${SERVER_IP}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${PUBLIC_KEY}" "${SHORT_ID}" "${spx_enc}" "${path_enc}" "${XHTTP_MODE}" "${tag}"
+      "${uuid}" "${CLIENT_ADDRESS}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${PUBLIC_KEY}" "${SHORT_ID}" "${spx_enc}" "${path_enc}" "${XHTTP_MODE}" "${tag}"
+  elif [[ "${NETWORK}" == "grpc" ]]; then
+    printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=%s&pbk=%s&sid=%s&spx=%s&type=grpc&serviceName=%s&mode=multi#%s' \
+      "${uuid}" "${CLIENT_ADDRESS}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${PUBLIC_KEY}" "${SHORT_ID}" "${spx_enc}" "${GRPC_SERVICE_NAME}" "${tag}"
   else
     printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=%s&pbk=%s&sid=%s&spx=%s&type=tcp#%s' \
-      "${uuid}" "${SERVER_IP}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${PUBLIC_KEY}" "${SHORT_ID}" "${spx_enc}" "${tag}"
+      "${uuid}" "${CLIENT_ADDRESS}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${PUBLIC_KEY}" "${SHORT_ID}" "${spx_enc}" "${tag}"
   fi
 }
 
@@ -141,7 +165,7 @@ cmd_add() {
 
   load_server_env
   local client_flow="xtls-rprx-vision"
-  if [[ "${NETWORK}" == "xhttp" ]]; then
+  if [[ "${NETWORK}" == "xhttp" || "${NETWORK}" == "grpc" ]]; then
     client_flow=""
   fi
 
@@ -256,7 +280,7 @@ cmd_link() {
     | map(select(.id == \$id)) | .[0].email // \"client\"
   " "${CONFIG_FILE}")"
 
-  if [[ -z "${PUBLIC_KEY:-}" ]]; then
+  if [[ "${SECURITY}" != "tls" && -z "${PUBLIC_KEY:-}" ]]; then
     echo "Public key не найден. Запустите fix-xray.sh" >&2
     exit 1
   fi
