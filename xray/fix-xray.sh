@@ -65,6 +65,14 @@ NETWORK="$(jq -r '.inbounds[0].streamSettings.network // "tcp"' "${CONFIG_FILE}"
 XHTTP_PATH="$(jq -r '.inbounds[0].streamSettings.xhttpSettings.path // empty' "${CONFIG_FILE}")"
 XHTTP_MODE="$(jq -r '.inbounds[0].streamSettings.xhttpSettings.mode // "auto"' "${CONFIG_FILE}")"
 XHTTP_MODE="${XHTTP_MODE:-auto}"
+XHTTP_HOST="${XHTTP_HOST:-$(jq -r '.inbounds[0].streamSettings.xhttpSettings.host // empty' "${CONFIG_FILE}")}"
+CDN="${CDN:-0}"
+if [[ "${CDN}" == "1" ]]; then
+  CLIENT_XHTTP_MODE="${CLIENT_XHTTP_MODE:-packet-up}"
+  XHTTP_HOST="${XHTTP_HOST:-${CDN_HOST:-${TLS_DOMAIN:-}}}"
+else
+  CLIENT_XHTTP_MODE="${CLIENT_XHTTP_MODE:-${XHTTP_MODE}}"
+fi
 GRPC_SERVICE_NAME="$(jq -r '.inbounds[0].streamSettings.grpcSettings.serviceName // empty' "${CONFIG_FILE}")"
 if [[ -f "${CONFIG_DIR}/install.env" ]]; then
   # shellcheck disable=SC1091
@@ -89,7 +97,11 @@ fi
 echo ""
 echo "Клиентская ссылка:"
 if [[ "${SECURITY}" == "tls" && "${NETWORK}" == "xhttp" ]]; then
-  echo "vless://${UUID}@${CLIENT_ADDRESS}:${PORT}?encryption=none&security=tls&sni=${SNI}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${PATH_ENC}&mode=${XHTTP_MODE}#VLESS-xhttp-tls"
+  if [[ "${CDN}" == "1" && -n "${XHTTP_HOST}" ]]; then
+    echo "vless://${UUID}@${CLIENT_ADDRESS}:${PORT}?encryption=none&security=tls&sni=${SNI}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&host=${XHTTP_HOST}&path=${PATH_ENC}&mode=${CLIENT_XHTTP_MODE}#VLESS-xhttp-cdn"
+  else
+    echo "vless://${UUID}@${CLIENT_ADDRESS}:${PORT}?encryption=none&security=tls&sni=${SNI}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${PATH_ENC}&mode=${CLIENT_XHTTP_MODE}#VLESS-xhttp-tls"
+  fi
 elif [[ "${SECURITY}" == "tls" && "${NETWORK}" == "grpc" ]]; then
   echo "vless://${UUID}@${CLIENT_ADDRESS}:${PORT}?encryption=none&security=tls&sni=${SNI}&fp=chrome&alpn=h2&type=grpc&serviceName=${GRPC_SERVICE_NAME}&mode=multi#VLESS-grpc-tls"
 elif [[ "${NETWORK}" == "xhttp" ]]; then

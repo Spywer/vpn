@@ -70,14 +70,23 @@ if [[ -f "${CONFIG}" ]] && command -v jq >/dev/null 2>&1; then
   LISTEN="$(jq -r '.inbounds[] | select(.protocol=="vless") | "\(.listen // "0.0.0.0"):\(.port)"' "${CONFIG}" | head -1)"
   SHORT_IDS="$(jq -r '.inbounds[] | select(.protocol=="vless") | .streamSettings.realitySettings.shortIds // [] | map(if .=="" then "(empty)" else . end) | join(", ")' "${CONFIG}" | head -1)"
   XHTTP_PATH="$(jq -r '.inbounds[] | select(.protocol=="vless") | .streamSettings.xhttpSettings.path // empty' "${CONFIG}" | head -1)"
+  XHTTP_HOST="$(jq -r '.inbounds[] | select(.protocol=="vless") | .streamSettings.xhttpSettings.host // empty' "${CONFIG}" | head -1)"
+  SEC="$(jq -r '.inbounds[] | select(.protocol=="vless") | .streamSettings.security // "reality"' "${CONFIG}" | head -1)"
   GRPC_SVC="$(jq -r '.inbounds[] | select(.protocol=="vless") | .streamSettings.grpcSettings.serviceName // empty' "${CONFIG}" | head -1)"
   echo "listen:    ${LISTEN}"
   echo "network:   ${NETWORK}"
+  echo "security:  ${SEC}"
   echo "dest:      ${DEST}"
   echo "serverNames: ${SNI_LIST}"
   echo "shortIds:  ${SHORT_IDS}"
   [[ -n "${XHTTP_PATH}" ]] && echo "xhttp path: ${XHTTP_PATH}"
+  [[ -n "${XHTTP_HOST}" ]] && echo "xhttp host: ${XHTTP_HOST}"
   [[ -n "${GRPC_SVC}" ]] && echo "grpc serviceName: ${GRPC_SVC}"
+  if [[ -f "${ENV_FILE}" ]]; then
+    # shellcheck disable=SC1090
+    source "${ENV_FILE}"
+    [[ "${CDN:-0}" == "1" ]] && echo "CDN:       yes (${CDN_HOST:-${TLS_DOMAIN:-}})"
+  fi
 
   if [[ "${SHORT_IDS}" == *"(empty)"* ]]; then
     echo "Внимание: в shortIds есть пустой sid — лучше один явный shortId."

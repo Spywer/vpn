@@ -13,6 +13,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/reality-keys.sh"
 # shellcheck source=lib/nginx-reality.sh
 source "${SCRIPT_DIR}/lib/nginx-reality.sh"
+# shellcheck source=lib/cdn-tls.sh
+source "${SCRIPT_DIR}/lib/cdn-tls.sh"
 
 # Неблокирующая проверка маскировки Reality (timeout 5с). Не роняет генерацию.
 check_reality_dest() {
@@ -109,16 +111,27 @@ else
 fi
 
 SECURITY="reality"
+CDN=0
+CDN_HOST=""
+CLIENT_XHTTP_MODE=""
 if [[ "${NETWORK}" == "xhttp" || "${NETWORK}" == "grpc" ]]; then
   echo ""
   echo "Шифрование / маскировка:"
   echo "  1) reality — без своего домена (SNI чужого сайта)"
-  echo "  2) tls     — свой домен + сертификат (Let's Encrypt)"
+  echo "  2) tls     — свой домен напрямую (Let's Encrypt)"
+  echo "  3) tls+cdn — TLS+XHTTP через Cloudflare (IP origin скрыт)"
   read -rp "Выбор [1]: " SEC_CHOICE
   SEC_CHOICE="${SEC_CHOICE:-1}"
   case "${SEC_CHOICE}" in
-    2|tls|TLS) SECURITY="tls" ;;
-    *) SECURITY="reality" ;;
+    2|tls|TLS) SECURITY="tls"; CDN=0 ;;
+    3|cdn|CDN|tls+cdn|TLS+CDN)
+      SECURITY="tls"
+      CDN=1
+      if [[ "${NETWORK}" == "grpc" ]]; then
+        echo "gRPC через CDN: в Cloudflare включите Network → gRPC = On."
+      fi
+      ;;
+    *) SECURITY="reality"; CDN=0 ;;
   esac
 else
   echo "Для tcp используется только Reality (TCP/TLS на мобильном обычно не работает)."
@@ -127,6 +140,7 @@ fi
 
 XHTTP_PATH=""
 XHTTP_MODE="auto"
+XHTTP_HOST=""
 GRPC_SERVICE_NAME=""
 FLOW="xtls-rprx-vision"
 if [[ "${NETWORK}" == "xhttp" ]]; then
@@ -135,15 +149,23 @@ if [[ "${NETWORK}" == "xhttp" ]]; then
   read -rp "XHTTP path [${DEFAULT_PATH}]: " XHTTP_PATH
   XHTTP_PATH="${XHTTP_PATH:-${DEFAULT_PATH}}"
   [[ "${XHTTP_PATH}" == /* ]] || XHTTP_PATH="/${XHTTP_PATH}"
-  read -rp "XHTTP mode [auto]: " XHTTP_MODE
-  XHTTP_MODE="${XHTTP_MODE:-auto}"
-  case "${XHTTP_MODE}" in
-    auto|packet-up|stream-up|stream-one) ;;
-    *)
-      echo "Неизвестный mode: ${XHTTP_MODE}, использую auto"
-      XHTTP_MODE="auto"
-      ;;
-  esac
+  if [[ "${CDN}" == "1" ]]; then
+    # Сервер auto принимает все режимы; клиенту через CDN нужен packet-up.
+    XHTTP_MODE="auto"
+    CLIENT_XHTTP_MODE="packet-up"
+    echo "XHTTP mode на сервере: auto; в клиентской ссылке: packet-up (CDN)."
+  else
+    read -rp "XHTTP mode [auto]: " XHTTP_MODE
+    XHTTP_MODE="${XHTTP_MODE:-auto}"
+    case "${XHTTP_MODE}" in
+      auto|packet-up|stream-up|stream-one) ;;
+      *)
+        echo "Неизвестный mode: ${XHTTP_MODE}, использую auto"
+        XHTTP_MODE="auto"
+        ;;
+    esac
+    CLIENT_XHTTP_MODE="${XHTTP_MODE}"
+  fi
 elif [[ "${NETWORK}" == "grpc" ]]; then
   FLOW=""
   DEFAULT_SVC="grpc$(openssl rand -hex 4)"
@@ -154,14 +176,35 @@ elif [[ "${NETWORK}" == "grpc" ]]; then
 fi
 
 load_nginx_install_env
-if [[ "${NGINX_MODE}" == "1" ]]; then
+if [[ "${CDN}" == "1" && "${NGINX_MODE}" == "1" ]]; then
+  echo ""
+  echo "Nginx+Reality на 443: CDN-домен пропишется в ssl_preread → Xray."
+  echo "Клиент ходит на CDN:443; Cloudflare бьёт в origin:443 с вашим SNI."
+fi
+if [[ "${NGINX_MODE}" == "1" && "${CDN}" != "1" ]]; then
   PORT="${PUBLIC_PORT}"
   LISTEN_ADDR="${XRAY_BIND}"
   LISTEN_PORT="${XRAY_PORT}"
   echo "Режим Nginx: клиенты на порту ${PORT}, Xray слушает ${LISTEN_ADDR}:${LISTEN_PORT}"
+elif [[ "${NGINX_MODE}" == "1" && "${CDN}" == "1" ]]; then
+  PORT="${PUBLIC_PORT:-443}"
+  LISTEN_ADDR="${XRAY_BIND}"
+  LISTEN_PORT="${XRAY_PORT}"
+  echo "CDN + Nginx: публичный ${PORT}, Xray ${LISTEN_ADDR}:${LISTEN_PORT}"
 else
-  read -rp "Порт Xray [443]: " PORT
-  PORT="${PORT:-443}"
+  if [[ "${CDN}" == "1" ]]; then
+    echo ""
+    echo "Порт origin (тот же, что у клиента; HTTPS-порты CF:"
+    echo "  443, 2053, 2083, 2087, 2096, 8443)"
+    read -rp "Порт [443]: " PORT
+    PORT="${PORT:-443}"
+    if ! is_cdn_https_port "${PORT}"; then
+      echo "Внимание: ${PORT} Cloudflare Free/Pro может не проксировать."
+    fi
+  else
+    read -rp "Порт Xray [443]: " PORT
+    PORT="${PORT:-443}"
+  fi
   LISTEN_ADDR="0.0.0.0"
   LISTEN_PORT="${PORT}"
 fi
@@ -189,9 +232,14 @@ SERVER_IP="$(curl -4 -fsS ifconfig.me 2>/dev/null || curl -4 -fsS icanhazip.com 
 
 if [[ "${SECURITY}" == "tls" ]]; then
   echo ""
-  echo "TLS: нужен домен с A-записью на этот VPS."
+  if [[ "${CDN}" == "1" ]]; then
+    echo "CDN: поддомен с оранжевым облаком Cloudflare (A → IP VPS, Proxied)."
+    echo "Рекомендуется отдельный хост, например cdn.example.com / vpn.example.com."
+  else
+    echo "TLS: нужен домен с A-записью на этот VPS (серое облако / без CDN)."
+  fi
   if [[ "${NGINX_MODE}" == "1" && -n "${WEB_DOMAIN:-}" ]]; then
-    echo "Сайт уже на ${WEB_DOMAIN}. Для VPN лучше отдельный поддомен (например vpn.${WEB_DOMAIN})."
+    echo "Сайт уже на ${WEB_DOMAIN}. Для VPN лучше отдельный поддомен."
   fi
   read -rp "Домен для VPN TLS: " TLS_DOMAIN
   if [[ ! "${TLS_DOMAIN}" =~ ^[A-Za-z0-9_]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9_])?(\.[A-Za-z0-9_]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9_])?)+$ ]]; then
@@ -200,29 +248,62 @@ if [[ "${SECURITY}" == "tls" ]]; then
   fi
   SNI="${TLS_DOMAIN}"
   CLIENT_ADDRESS="${TLS_DOMAIN}"
-  CERT_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/fullchain.pem"
-  KEY_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/privkey.pem"
-  read -rp "Путь к fullchain [${CERT_FILE}]: " CERT_IN
-  CERT_FILE="${CERT_IN:-${CERT_FILE}}"
-  read -rp "Путь к privkey [${KEY_FILE}]: " KEY_IN
-  KEY_FILE="${KEY_IN:-${KEY_FILE}}"
+  CDN_HOST="${TLS_DOMAIN}"
+  if [[ "${NETWORK}" == "xhttp" ]]; then
+    XHTTP_HOST="${TLS_DOMAIN}"
+  fi
 
-  if [[ ! -f "${CERT_FILE}" || ! -f "${KEY_FILE}" ]]; then
-    read -rp "Сертификатов нет. Получить через certbot (webroot /var/www/html)? [Y/n]: " CB
-    CB="${CB:-y}"
-    if [[ "${CB}" =~ ^[Yy]$ ]]; then
-      apt-get install -y certbot
-      mkdir -p /var/www/html
-      if ! certbot certonly --webroot -w /var/www/html -d "${TLS_DOMAIN}" \
-        --non-interactive --agree-tos --register-unsafely-without-email; then
-        echo "Certbot не выдал сертификат. Положите файлы вручную и перезапустите generate-config.sh"
+  if [[ "${CDN}" == "1" ]]; then
+    echo ""
+    echo "Сертификат origin (Cloudflare → VPS):"
+    echo "  1) Cloudflare Origin CA (рекомендуется, до 15 лет, без certbot)"
+    echo "  2) Уже есть PEM (Let's Encrypt / Origin)"
+    read -rp "Выбор [1]: " CERT_CHOICE
+    CERT_CHOICE="${CERT_CHOICE:-1}"
+    case "${CERT_CHOICE}" in
+      2)
+        CERT_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/fullchain.pem"
+        KEY_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/privkey.pem"
+        read -rp "Путь к fullchain/origin.pem [${CERT_FILE}]: " CERT_IN
+        CERT_FILE="${CERT_IN:-${CERT_FILE}}"
+        read -rp "Путь к privkey/origin.key [${KEY_FILE}]: " KEY_IN
+        KEY_FILE="${KEY_IN:-${KEY_FILE}}"
+        if [[ ! -f "${CERT_FILE}" || ! -f "${KEY_FILE}" ]]; then
+          echo "Нужны ${CERT_FILE} и ${KEY_FILE}"
+          exit 1
+        fi
+        ;;
+      *)
+        if ! install_cdn_origin_cert "${CDN_DEFAULT_CERT}" "${CDN_DEFAULT_KEY}"; then
+          exit 1
+        fi
+        ;;
+    esac
+  else
+    CERT_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/fullchain.pem"
+    KEY_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/privkey.pem"
+    read -rp "Путь к fullchain [${CERT_FILE}]: " CERT_IN
+    CERT_FILE="${CERT_IN:-${CERT_FILE}}"
+    read -rp "Путь к privkey [${KEY_FILE}]: " KEY_IN
+    KEY_FILE="${KEY_IN:-${KEY_FILE}}"
+
+    if [[ ! -f "${CERT_FILE}" || ! -f "${KEY_FILE}" ]]; then
+      read -rp "Сертификатов нет. Получить через certbot (webroot /var/www/html)? [Y/n]: " CB
+      CB="${CB:-y}"
+      if [[ "${CB}" =~ ^[Yy]$ ]]; then
+        apt-get install -y certbot
+        mkdir -p /var/www/html
+        if ! certbot certonly --webroot -w /var/www/html -d "${TLS_DOMAIN}" \
+          --non-interactive --agree-tos --register-unsafely-without-email; then
+          echo "Certbot не выдал сертификат. Положите файлы вручную и перезапустите generate-config.sh"
+          exit 1
+        fi
+        CERT_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/fullchain.pem"
+        KEY_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/privkey.pem"
+      else
+        echo "Нужны ${CERT_FILE} и ${KEY_FILE}"
         exit 1
       fi
-      CERT_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/fullchain.pem"
-      KEY_FILE="/etc/letsencrypt/live/${TLS_DOMAIN}/privkey.pem"
-    else
-      echo "Нужны ${CERT_FILE} и ${KEY_FILE}"
-      exit 1
     fi
   fi
 else
@@ -297,7 +378,18 @@ else
 fi
 
 if [[ "${NETWORK}" == "xhttp" ]]; then
-  STREAM_NETWORK_JSON="$(cat <<EOF
+  if [[ -n "${XHTTP_HOST}" ]]; then
+    STREAM_NETWORK_JSON="$(cat <<EOF
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "${XHTTP_PATH}",
+          "host": "${XHTTP_HOST}",
+          "mode": "${XHTTP_MODE}"
+        },
+EOF
+)"
+  else
+    STREAM_NETWORK_JSON="$(cat <<EOF
         "network": "xhttp",
         "xhttpSettings": {
           "path": "${XHTTP_PATH}",
@@ -305,6 +397,7 @@ if [[ "${NETWORK}" == "xhttp" ]]; then
         },
 EOF
 )"
+  fi
   CLIENT_JSON="$(cat <<EOF
           {
             "id": "${CLIENT_UUID}",
@@ -419,6 +512,7 @@ ${SECURITY_JSON}
 }
 EOF
 
+CLIENT_XHTTP_MODE="${CLIENT_XHTTP_MODE:-${XHTTP_MODE}}"
 cat > "${ENV_FILE}" <<EOF
 PROFILE=${PROFILE}
 SERVER_IP=${SERVER_IP}
@@ -432,12 +526,16 @@ PUBLIC_KEY=${PUBLIC_KEY}
 SHORT_ID=${SHORT_ID}
 SNI=${SNI}
 SECURITY=${SECURITY}
+CDN=${CDN}
+CDN_HOST=${CDN_HOST}
 NETWORK=${NETWORK}
 FLOW=${FLOW}
 FINGERPRINT=${FINGERPRINT}
 SPIDER_X=${SPIDER_X}
 XHTTP_PATH=${XHTTP_PATH}
 XHTTP_MODE=${XHTTP_MODE}
+XHTTP_HOST=${XHTTP_HOST}
+CLIENT_XHTTP_MODE=${CLIENT_XHTTP_MODE}
 GRPC_SERVICE_NAME=${GRPC_SERVICE_NAME}
 TLS_DOMAIN=${TLS_DOMAIN}
 CERT_FILE=${CERT_FILE}
@@ -482,10 +580,19 @@ systemctl --no-pager --full status xray || true
 
 SPX_ENC="$(printf '%s' "${SPIDER_X:-/}" | sed 's|/|%2F|g')"
 PATH_ENC="$(printf '%s' "${XHTTP_PATH}" | sed 's|/|%2F|g')"
-TAG_NAME="VLESS-${NETWORK}-${SECURITY}"
+LINK_XHTTP_MODE="${CLIENT_XHTTP_MODE:-${XHTTP_MODE}}"
+if [[ "${CDN}" == "1" ]]; then
+  TAG_NAME="VLESS-${NETWORK}-cdn"
+else
+  TAG_NAME="VLESS-${NETWORK}-${SECURITY}"
+fi
 if [[ "${SECURITY}" == "tls" ]]; then
   if [[ "${NETWORK}" == "xhttp" ]]; then
-    VLESS_URI="vless://${CLIENT_UUID}@${CLIENT_ADDRESS}:${PORT}?encryption=none&security=tls&sni=${SNI}&fp=${FINGERPRINT}&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${PATH_ENC}&mode=${XHTTP_MODE}#${TAG_NAME}"
+    if [[ "${CDN}" == "1" && -n "${XHTTP_HOST}" ]]; then
+      VLESS_URI="vless://${CLIENT_UUID}@${CLIENT_ADDRESS}:${PORT}?encryption=none&security=tls&sni=${SNI}&fp=${FINGERPRINT}&alpn=h2%2Chttp%2F1.1&type=xhttp&host=${XHTTP_HOST}&path=${PATH_ENC}&mode=${LINK_XHTTP_MODE}#${TAG_NAME}"
+    else
+      VLESS_URI="vless://${CLIENT_UUID}@${CLIENT_ADDRESS}:${PORT}?encryption=none&security=tls&sni=${SNI}&fp=${FINGERPRINT}&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${PATH_ENC}&mode=${LINK_XHTTP_MODE}#${TAG_NAME}"
+    fi
   elif [[ "${NETWORK}" == "grpc" ]]; then
     VLESS_URI="vless://${CLIENT_UUID}@${CLIENT_ADDRESS}:${PORT}?encryption=none&security=tls&sni=${SNI}&fp=${FINGERPRINT}&alpn=h2&type=grpc&serviceName=${GRPC_SERVICE_NAME}&mode=multi#${TAG_NAME}"
   fi
@@ -505,7 +612,7 @@ echo "Address:     ${CLIENT_ADDRESS}"
 echo "IP:          ${SERVER_IP}"
 echo "Port:        ${PORT}"
 echo "UUID:        ${CLIENT_UUID}"
-echo "Security:    ${SECURITY}"
+echo "Security:    ${SECURITY}$([[ "${CDN}" == "1" ]] && echo " (CDN)")"
 echo "Network:     ${NETWORK}"
 echo "SNI:         ${SNI}"
 if [[ "${SECURITY}" == "reality" ]]; then
@@ -513,10 +620,12 @@ if [[ "${SECURITY}" == "reality" ]]; then
   echo "Short ID:    ${SHORT_ID}"
 else
   echo "Cert:        ${CERT_FILE}"
+  [[ "${CDN}" == "1" ]] && echo "CDN host:    ${CDN_HOST}"
 fi
 if [[ "${NETWORK}" == "xhttp" ]]; then
   echo "XHTTP path:  ${XHTTP_PATH}"
-  echo "XHTTP mode:  ${XHTTP_MODE}"
+  echo "XHTTP mode:  server=${XHTTP_MODE}, client=${LINK_XHTTP_MODE}"
+  [[ -n "${XHTTP_HOST}" ]] && echo "XHTTP host:  ${XHTTP_HOST}"
   echo "Flow:        (пусто)"
 elif [[ "${NETWORK}" == "grpc" ]]; then
   echo "gRPC service: ${GRPC_SERVICE_NAME}"
@@ -544,21 +653,30 @@ else
   echo "Откройте порт ${PORT}/tcp в ufw и панели VPS."
 fi
 
+if [[ "${CDN}" == "1" ]]; then
+  print_cdn_cloudflare_checklist "${TLS_DOMAIN}" "${PORT}"
+fi
+
 if [[ "${PROFILE}" == "ru" ]]; then
   echo ""
   echo "=========================================="
   echo " Рекомендации для клиентов из РФ"
   echo "=========================================="
-  case "${NETWORK}/${SECURITY}" in
-    tcp/*)
-      echo "1. На смартфоне TCP часто режется. Лучше xhttp+reality или xhttp+tls."
+  case "${CDN}/${NETWORK}/${SECURITY}" in
+    1/*/tls)
+      echo "1. ${NETWORK}+TLS через CDN — адрес ${CLIENT_ADDRESS}:${PORT}, не IP VPS."
+      echo "   Fragment/Vision не включать; mode=packet-up."
+      echo "   В routing: домен ${CLIENT_ADDRESS} → proxy; IP origin можно не трогать."
+      ;;
+    0/tcp/*)
+      echo "1. На смартфоне TCP часто режется. Лучше xhttp+reality, xhttp+tls или tls+cdn."
       echo "   Если оставляете tcp: Fragment → tlshello (100-200 / 10-20)."
       ;;
-    */tls)
+    0/*/tls)
       echo "1. ${NETWORK}+TLS — адрес в клиенте: домен ${CLIENT_ADDRESS}, SNI=${SNI}."
       echo "   Fragment/Vision не включать."
       ;;
-    grpc/*)
+    0/grpc/*)
       echo "1. gRPC+Reality — рабочий вариант для смартфона."
       echo "   Fragment/Vision не включать; serviceName только из ссылки."
       ;;
@@ -567,9 +685,9 @@ if [[ "${PROFILE}" == "ru" ]]; then
       echo "   Fragment не включать; flow пустой; path/mode только из ссылки."
       ;;
   esac
-  echo "2. TUN Mode + fingerprint chrome. IP ${SERVER_IP} (и домен VPN) → direct."
-  echo "3. Не работает на мобильном: VLESS/TCP/TLS. Рабочие: XHTTP/Reality, XHTTP/TLS, gRPC/Reality."
+  echo "2. TUN Mode + fingerprint chrome. IP ${SERVER_IP} (и домен VPN) → direct (кроме CDN-домена)."
+  echo "3. Не работает на мобильном: VLESS/TCP/TLS. Рабочие: XHTTP/Reality, XHTTP/TLS, XHTTP/CDN, gRPC/Reality."
   echo "4. Избегайте VPS у Hetzner/DO/OVH. Лучше: TR/KZ/FI и менее известные DC."
-  echo "5. Если всё равно «замирает» — мост: bridge-ru.md"
+  echo "5. Если всё равно «замирает» — мост: bridge-ru.md или CDN: cdn.md"
   echo "6. DPI-тест: https://hyperion-cs.github.io/dpi-checkers/ru/tcp-16-20/"
 fi

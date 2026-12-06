@@ -30,6 +30,25 @@
 
 Минимальный тариф (1 vCPU, 512 MB), IP в РФ (Timeweb, Selectel, VDSina).
 
+### Автоустановка
+
+На RU VPS скопируйте каталог `xray/` и запустите:
+
+```bash
+cd /opt/vpn/xray
+sudo bash install-bridge.sh
+```
+
+Скрипт:
+- поставит Xray (если ещё нет);
+- спросит параметры **зарубежного** hop (из `client.env` / `clients.sh link` на EU);
+- создаст **свои** Reality-ключи для inbound моста;
+- выдаст `vless://` ссылку на **RU IP**.
+
+Inbound по умолчанию — xhttp+Reality (для смартфона). Outbound подстраивается под tcp/xhttp/grpc и reality/tls EU.
+
+### Вручную
+
 На мосте: отдельный `xray x25519` → свои ключи. Inbound для клиентов + outbound на EU.
 
 ### Пример: tcp + Reality на обоих hops
@@ -100,6 +119,8 @@
 - `flow` у пользователя outbound — **пустая строка** (не Vision)
 - `streamSettings.network` = `xhttp`
 - `xhttpSettings.path` / `mode` — как на EU (`auto` и path из `client.env`)
+
+Если EU за CDN (`tls+cdn`): адрес = CDN-домен, `security=tls`, mode `packet-up`, `host` = тот же домен. См. [cdn.md](cdn.md).
 
 Inbound моста для клиентов можно оставить tcp+Vision или тоже xhttp — главное не смешивать Vision с xhttp на одном hop.
 

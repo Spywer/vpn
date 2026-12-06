@@ -24,9 +24,9 @@ sudo bash generate-config.sh
 
 - Профиль: **ru**
 - Транспорт (профиль `ru`): **1** xhttp, **2** grpc, **3** tcp
-- Для xhttp/grpc — шифрование: **1** reality или **2** tls (свой домен + сертификат)
+- Для xhttp/grpc — шифрование: **1** reality, **2** tls (прямой домен), **3** tls+cdn (Cloudflare)
 - Порт: **443** (Enter; в режиме Nginx порт не спрашивается)
-- Reality: SNI **1** (apple). TLS: домен VPN и пути к сертификату / certbot
+- Reality: SNI **1** (apple). TLS: домен + certbot. CDN: Origin CA + оранжевое облако ([cdn.md](cdn.md))
 
 Сохраните **vless://** ссылку из вывода.
 
@@ -44,6 +44,7 @@ sudo bash fix-xray.sh
 |------------|----------|
 | VLESS / XHTTP / Reality | работает |
 | VLESS / XHTTP / TLS | работает |
+| VLESS / XHTTP / TLS + CDN | работает (IP origin скрыт) |
 | VLESS / gRPC / Reality | работает |
 | VLESS / TCP / TLS | **не работает** |
 | VLESS / TCP / Reality + Vision | часто режется; нужен Fragment или [мост](bridge-ru.md) |
@@ -51,21 +52,22 @@ sudo bash fix-xray.sh
 Как выбрать XHTTP:
 
 1. Транспорт → **1) xhttp**
-2. Шифрование → **1) reality** (без домена) или **2) tls** (домен + Let's Encrypt)
+2. Шифрование → **1) reality** / **2) tls** / **3) tls+cdn**
 
-| | Reality | TLS |
-|---|---------|-----|
-| Домен | не нужен | обязателен (лучше отдельный поддомен) |
-| Адрес в клиенте | IP VPS | ваш домен |
-| SNI | apple и т.п. | ваш домен |
-| Сертификат | нет | fullchain + privkey |
+| | Reality | TLS | TLS+CDN |
+|---|---------|-----|---------|
+| Домен | не нужен | прямой A на VPS | A + Proxied (CF) |
+| Адрес в клиенте | IP VPS | ваш домен | CDN-домен |
+| SNI | apple и т.п. | ваш домен | ваш домен |
+| Сертификат | нет | Let's Encrypt | Origin CA (реком.) |
+| XHTTP mode (клиент) | auto | auto | **packet-up** |
 
 В профиле `ru` по умолчанию транспорт **xhttp**, security **reality**.
 
-**path** (xhttp) — например `/a1b2c3d4`. **mode** — обычно `auto`.  
+**path** (xhttp) — например `/a1b2c3d4`. **mode** — обычно `auto`; через CDN — `packet-up` в ссылке.  
 **serviceName** (grpc) — например `grpca1b2c3d4`. Vision не ставить на xhttp/grpc.
 
-Примеры: `config.server.example.json`, `config.server.xhttp.example.json`, `config.server.xhttp-tls.example.json`, `config.server.grpc.example.json`.
+Примеры: `config.server.example.json`, `config.server.xhttp.example.json`, `config.server.xhttp-tls.example.json`, `config.server.xhttp-tls-cdn.example.json`, `config.server.grpc.example.json`. CDN: [cdn.md](cdn.md).
 
 ---
 
@@ -82,11 +84,12 @@ sudo bash fix-xray.sh
 
 | Ситуация | Что делать |
 |----------|------------|
-| Смартфон | XHTTP+Reality или gRPC+Reality; не TCP+TLS |
+| Смартфон | XHTTP+Reality / XHTTP+TLS/CDN / gRPC; не TCP+TLS |
 | tcp + РФ | Fragment tlshello; на мобильном лучше xhttp/grpc |
 | xhttp / grpc | без Vision; Fragment на них → тихие обрывы |
+| IP VPS режут / светят | `generate-config` → **3) tls+cdn** ([cdn.md](cdn.md)) |
 | TUN петля | IP VPS → direct, выше общего proxy-правила |
-| «Замирает» через 15–20 KB | DPI-тест → xhttp/grpc, Fragment или [bridge-ru.md](bridge-ru.md) |
+| «Замирает» через 15–20 KB | DPI-тест → xhttp/grpc, CDN, Fragment или `install-bridge.sh` ([bridge-ru.md](bridge-ru.md)) |
 | Ядра | server ≈ client; на сервере: `sudo bash update-xray.sh` |
 
 DPI-тест (VPN выкл.): https://hyperion-cs.github.io/dpi-checkers/ru/tcp-16-20/
@@ -139,15 +142,18 @@ sudo bash update-xray.sh force         # переустановить текущ
 | `install-server.sh` | Установка Xray (опционально за Nginx) |
 | `version.sh` | Проверка текущей и актуальной версии |
 | `update-xray.sh` | Обновление бинарника до актуальной версии |
-| `generate-config.sh` | Первичная настройка: профиль, tcp/xhttp, SNI |
+| `generate-config.sh` | Первичная настройка: reality / tls / tls+cdn |
+| `install-bridge.sh` | RU-мост: клиент → РФ → зарубежный Xray |
 | `fix-xray.sh` | Исправить ключи и права |
 | `clients.sh` | Клиенты: list / add / remove / link |
 | `change-port.sh` | Сменить порт (например 443) |
 | `config.server.example.json` | Пример inbound tcp + Reality |
 | `config.server.xhttp.example.json` | Пример inbound xhttp + Reality |
 | `config.server.xhttp-tls.example.json` | Пример inbound xhttp + TLS |
+| `config.server.xhttp-tls-cdn.example.json` | Пример inbound xhttp + TLS (CDN Origin CA) |
 | `config.server.grpc.example.json` | Пример inbound gRPC + Reality |
-| `bridge-ru.md` | Мост RU → EU для Мегафон |
+| `cdn.md` | TLS+XHTTP через Cloudflare |
+| `bridge-ru.md` | Мост RU → EU (чеклист + ручной пример) |
 
 Конфиг: `/usr/local/etc/xray/config.json`  
 Параметры клиента: `/usr/local/etc/xray/client.env` (`NETWORK`, `XHTTP_PATH`, `XHTTP_MODE`, …)
@@ -156,13 +162,14 @@ sudo bash update-xray.sh force         # переустановить текущ
 
 ## 6. Параметры подключения
 
-| Параметр | tcp+Reality | xhttp+Reality | xhttp+TLS | grpc+Reality |
-|----------|-------------|---------------|-----------|--------------|
-| Address | IP | IP | домен | IP |
-| Flow | Vision | пусто | пусто | пусто |
-| Path / serviceName | — | path | path | serviceName |
-| Security | reality | reality | tls | reality |
-| Ключи Reality | да | да | нет | да |
-| Сертификат | нет | нет | Let's Encrypt | нет |
+| Параметр | tcp+Reality | xhttp+Reality | xhttp+TLS | xhttp+CDN | grpc+Reality |
+|----------|-------------|---------------|-----------|-----------|--------------|
+| Address | IP | IP | домен | CDN-домен | IP |
+| Flow | Vision | пусто | пусто | пусто | пусто |
+| Path / serviceName | — | path | path | path+host | serviceName |
+| Security | reality | reality | tls | tls | reality |
+| Ключи Reality | да | да | нет | нет | да |
+| Сертификат | нет | нет | Let's Encrypt | Origin CA | нет |
+| Client mode | — | auto | auto | packet-up | — |
 
 Параметры ссылки — из `generate-config.sh` или `clients.sh link`.

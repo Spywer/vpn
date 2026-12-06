@@ -74,6 +74,15 @@ load_server_env() {
   XHTTP_PATH="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.xhttpSettings.path // empty' "${CONFIG_FILE}" | head -1)"
   XHTTP_MODE="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.xhttpSettings.mode // "auto"' "${CONFIG_FILE}" | head -1)"
   XHTTP_MODE="${XHTTP_MODE:-auto}"
+  XHTTP_HOST="${XHTTP_HOST:-$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.xhttpSettings.host // empty' "${CONFIG_FILE}" | head -1)}"
+  CDN="${CDN:-0}"
+  CDN_HOST="${CDN_HOST:-${XHTTP_HOST:-${TLS_DOMAIN:-}}}"
+  if [[ "${CDN}" == "1" ]]; then
+    CLIENT_XHTTP_MODE="${CLIENT_XHTTP_MODE:-packet-up}"
+    XHTTP_HOST="${XHTTP_HOST:-${CDN_HOST}}"
+  else
+    CLIENT_XHTTP_MODE="${CLIENT_XHTTP_MODE:-${XHTTP_MODE}}"
+  fi
   GRPC_SERVICE_NAME="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.grpcSettings.serviceName // empty' "${CONFIG_FILE}" | head -1)"
   FINGERPRINT="${FINGERPRINT:-chrome}"
   SPIDER_X="${SPIDER_X:-/}"
@@ -87,13 +96,19 @@ load_server_env() {
 build_vless_uri() {
   local uuid="$1"
   local name="$2"
-  local tag spx_enc path_enc
+  local tag spx_enc path_enc link_mode
   tag="$(echo "${name}" | sed 's/ /_/g')"
   spx_enc="$(printf '%s' "${SPIDER_X:-/}" | sed 's|/|%2F|g')"
+  link_mode="${CLIENT_XHTTP_MODE:-${XHTTP_MODE}}"
   if [[ "${SECURITY}" == "tls" && "${NETWORK}" == "xhttp" ]]; then
     path_enc="$(printf '%s' "${XHTTP_PATH:-/}" | sed 's|/|%2F|g')"
-    printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=%s&alpn=h2%%2Chttp%%2F1.1&type=xhttp&path=%s&mode=%s#%s' \
-      "${uuid}" "${CLIENT_ADDRESS}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${path_enc}" "${XHTTP_MODE}" "${tag}"
+    if [[ "${CDN}" == "1" && -n "${XHTTP_HOST}" ]]; then
+      printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=%s&alpn=h2%%2Chttp%%2F1.1&type=xhttp&host=%s&path=%s&mode=%s#%s' \
+        "${uuid}" "${CLIENT_ADDRESS}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${XHTTP_HOST}" "${path_enc}" "${link_mode}" "${tag}"
+    else
+      printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=%s&alpn=h2%%2Chttp%%2F1.1&type=xhttp&path=%s&mode=%s#%s' \
+        "${uuid}" "${CLIENT_ADDRESS}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${path_enc}" "${link_mode}" "${tag}"
+    fi
   elif [[ "${SECURITY}" == "tls" && "${NETWORK}" == "grpc" ]]; then
     printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=%s&alpn=h2&type=grpc&serviceName=%s&mode=multi#%s' \
       "${uuid}" "${CLIENT_ADDRESS}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${GRPC_SERVICE_NAME}" "${tag}"
