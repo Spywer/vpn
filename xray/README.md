@@ -20,9 +20,12 @@ sudo bash generate-config.sh
 - **1** — Xray напрямую
 - **2** — Nginx: `ssl_preread` на 443, сайт на `127.0.0.1:8443`, Xray на `127.0.0.1:10000`. Клиенты по-прежнему ходят на 443. SNI Reality прописывается в карту Nginx на шаге `generate-config.sh`
 
+В `generate-config.sh`:
+
 - Профиль: **ru**
+- Транспорт: **1** tcp или **2** xhttp (см. ниже)
 - Порт: **443** (Enter; в режиме Nginx порт не спрашивается)
-- SNI: **1** (microsoft) или **6** (samsung)
+- SNI: **1** (apple) или другой из списка
 
 Сохраните **vless://** ссылку из вывода.
 
@@ -32,14 +35,38 @@ sudo bash generate-config.sh
 sudo bash fix-xray.sh
 ```
 
+### Транспорт: tcp или xhttp
+
+| | tcp | xhttp |
+|---|-----|-------|
+| Что это | классический VLESS + Reality + Vision | тот же Reality, данные идут как HTTP-запросы |
+| Flow | `xtls-rprx-vision` | пусто (не ставить Vision) |
+| Доп. вопросы | нет | **path**, **mode** |
+
+**path** — HTTP-путь на сервере, например `/a1b2c3d4`. Должен совпасть в клиенте и на сервере. Скрипт предлагает случайный — обычно достаточно Enter.
+
+**mode** — как XHTTP шлёт данные:
+
+| mode | Когда |
+|------|--------|
+| `auto` | по умолчанию; сервер принимает любой, клиент выбирает сам |
+| `packet-up` | максимальная совместимость (CDN / странные прокси) |
+| `stream-up` | длинный streaming POST |
+| `stream-one` | один POST туда-обратно; часто с Reality |
+
+Для Reality обычно: path = Enter, mode = `auto`.
+
+Примеры конфигов: `config.server.example.json` (tcp), `config.server.xhttp.example.json` (xhttp).
+
 ---
 
 ## 2. Клиент (Windows, Мегафон)
 
 1. Импорт ссылки: v2rayN → **Серверы → Импорт из буфера**
 2. **TUN Mode** — включить
-3. **Параметры → Fragment** → `tlshello`, length `100-200`, interval `10-20`
-4. Fingerprint: **chrome**
+3. Fingerprint: **chrome**
+4. Для **tcp**: **Параметры → Fragment** → `tlshello`, length `100-200`, interval `10-20`
+5. Для **xhttp**: Fragment обычно не нужен; в ссылке уже есть `type=xhttp`, `path`, `mode`
 
 Если на мобильном «замирает» через 10–20 сек — нужен RU-мост: `bridge-ru.md`
 
@@ -86,27 +113,33 @@ sudo bash update-xray.sh force         # переустановить текущ
 
 | Файл | Назначение |
 |------|------------|
-| `install-server.sh` | Установка Xray |
+| `install-server.sh` | Установка Xray (опционально за Nginx) |
 | `version.sh` | Проверка текущей и актуальной версии |
 | `update-xray.sh` | Обновление бинарника до актуальной версии |
-| `generate-config.sh` | Первичная настройка |
+| `generate-config.sh` | Первичная настройка: профиль, tcp/xhttp, SNI |
 | `fix-xray.sh` | Исправить ключи и права |
 | `clients.sh` | Клиенты: list / add / remove / link |
 | `change-port.sh` | Сменить порт (например 443) |
+| `config.server.example.json` | Пример inbound tcp + Reality |
+| `config.server.xhttp.example.json` | Пример inbound xhttp + Reality |
 | `bridge-ru.md` | Мост RU → EU для Мегафон |
 
-Конфиг: `/usr/local/etc/xray/config.json`
+Конфиг: `/usr/local/etc/xray/config.json`  
+Параметры клиента: `/usr/local/etc/xray/client.env` (`NETWORK`, `XHTTP_PATH`, `XHTTP_MODE`, …)
 
 ---
 
 ## 6. Параметры подключения
 
-| Параметр | Значение |
-|----------|---------|
-| Протокол | VLESS |
-| Порт | 443 |
-| Flow | xtls-rprx-vision |
-| Security | Reality |
-| Fingerprint | chrome |
+| Параметр | tcp | xhttp |
+|----------|-----|-------|
+| Протокол | VLESS | VLESS |
+| Порт | 443 | 443 |
+| Network | `tcp` | `xhttp` |
+| Flow | `xtls-rprx-vision` | пусто |
+| Path | — | например `/a1b2c3d4` |
+| Mode | — | обычно `auto` |
+| Security | Reality | Reality |
+| Fingerprint | chrome | chrome |
 
-UUID, public key, shortId, SNI — из вывода `generate-config.sh` или `clients.sh link`.
+UUID, public key, shortId, SNI, path — из вывода `generate-config.sh` или `clients.sh link`.

@@ -47,7 +47,18 @@ load_server_env() {
   fi
   SNI="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.realitySettings.serverNames[0]' "${CONFIG_FILE}")"
   SHORT_ID="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.realitySettings.shortIds[] | select(. != "")' "${CONFIG_FILE}" | head -1)"
+  NETWORK="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.network // "tcp"' "${CONFIG_FILE}" | head -1)"
+  NETWORK="${NETWORK:-tcp}"
+  XHTTP_PATH="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.xhttpSettings.path // empty' "${CONFIG_FILE}" | head -1)"
+  XHTTP_MODE="$(jq -r '.inbounds[] | select(.protocol == "vless") | .streamSettings.xhttpSettings.mode // "auto"' "${CONFIG_FILE}" | head -1)"
+  XHTTP_MODE="${XHTTP_MODE:-auto}"
   FINGERPRINT="${FINGERPRINT:-chrome}"
+  SPIDER_X="${SPIDER_X:-/}"
+  if [[ "${NETWORK}" == "xhttp" ]]; then
+    FLOW=""
+  else
+    FLOW="${FLOW:-xtls-rprx-vision}"
+  fi
 
   if [[ -z "${PUBLIC_KEY:-}" ]]; then
     local private_key derived
@@ -62,10 +73,17 @@ load_server_env() {
 build_vless_uri() {
   local uuid="$1"
   local name="$2"
-  local tag
+  local tag spx_enc path_enc
   tag="$(echo "${name}" | sed 's/ /_/g')"
-  printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=%s&pbk=%s&sid=%s&spx=%%2F&type=tcp#%s' \
-    "${uuid}" "${SERVER_IP}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${PUBLIC_KEY}" "${SHORT_ID}" "${tag}"
+  spx_enc="$(printf '%s' "${SPIDER_X:-/}" | sed 's|/|%2F|g')"
+  if [[ "${NETWORK}" == "xhttp" ]]; then
+    path_enc="$(printf '%s' "${XHTTP_PATH:-/}" | sed 's|/|%2F|g')"
+    printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=%s&pbk=%s&sid=%s&spx=%s&type=xhttp&path=%s&mode=%s#%s' \
+      "${uuid}" "${SERVER_IP}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${PUBLIC_KEY}" "${SHORT_ID}" "${spx_enc}" "${path_enc}" "${XHTTP_MODE}" "${tag}"
+  else
+    printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=%s&pbk=%s&sid=%s&spx=%s&type=tcp#%s' \
+      "${uuid}" "${SERVER_IP}" "${PORT}" "${SNI}" "${FINGERPRINT}" "${PUBLIC_KEY}" "${SHORT_ID}" "${spx_enc}" "${tag}"
+  fi
 }
 
 apply_config() {
@@ -121,11 +139,17 @@ cmd_add() {
     exit 1
   fi
 
+  load_server_env
+  local client_flow="xtls-rprx-vision"
+  if [[ "${NETWORK}" == "xhttp" ]]; then
+    client_flow=""
+  fi
+
   tmp="$(mktemp)"
-  jq --arg id "${uuid}" --arg email "${name}" '
+  jq --arg id "${uuid}" --arg email "${name}" --arg flow "${client_flow}" '
     .inbounds |= map(
       if .protocol == "vless" then
-        .settings.clients += [{"id": $id, "flow": "xtls-rprx-vision", "email": $email}]
+        .settings.clients += [{"id": $id, "flow": $flow, "email": $email}]
       else .
       end
     )

@@ -31,6 +31,37 @@ echo "  intl — для остальных регионов"
 read -rp "Профиль [ru]: " PROFILE
 PROFILE="${PROFILE:-ru}"
 
+echo ""
+echo "Транспорт:"
+echo "  1) tcp   — VLESS + Reality + Vision (классический)"
+echo "  2) xhttp — VLESS + Reality + XHTTP (без flow)"
+read -rp "Выбор [1]: " TRANSPORT_CHOICE
+TRANSPORT_CHOICE="${TRANSPORT_CHOICE:-1}"
+case "${TRANSPORT_CHOICE}" in
+  2|xhttp|XHTTP) NETWORK="xhttp" ;;
+  *) NETWORK="tcp" ;;
+esac
+
+XHTTP_PATH=""
+XHTTP_MODE="auto"
+FLOW="xtls-rprx-vision"
+if [[ "${NETWORK}" == "xhttp" ]]; then
+  FLOW=""
+  DEFAULT_PATH="/$(openssl rand -hex 8)"
+  read -rp "XHTTP path [${DEFAULT_PATH}]: " XHTTP_PATH
+  XHTTP_PATH="${XHTTP_PATH:-${DEFAULT_PATH}}"
+  [[ "${XHTTP_PATH}" == /* ]] || XHTTP_PATH="/${XHTTP_PATH}"
+  read -rp "XHTTP mode [auto]: " XHTTP_MODE
+  XHTTP_MODE="${XHTTP_MODE:-auto}"
+  case "${XHTTP_MODE}" in
+    auto|packet-up|stream-up|stream-one) ;;
+    *)
+      echo "Неизвестный mode: ${XHTTP_MODE}, использую auto"
+      XHTTP_MODE="auto"
+      ;;
+  esac
+fi
+
 load_nginx_install_env
 if [[ "${NGINX_MODE}" == "1" ]]; then
   PORT="${PUBLIC_PORT}"
@@ -126,6 +157,36 @@ else
   SERVER_NAMES="\"${SNI}\""
 fi
 
+if [[ "${NETWORK}" == "xhttp" ]]; then
+  STREAM_NETWORK_JSON="$(cat <<EOF
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "${XHTTP_PATH}",
+          "mode": "${XHTTP_MODE}"
+        },
+EOF
+)"
+  CLIENT_JSON="$(cat <<EOF
+          {
+            "id": "${CLIENT_UUID}",
+            "flow": ""
+          }
+EOF
+)"
+else
+  STREAM_NETWORK_JSON="$(cat <<EOF
+        "network": "tcp",
+EOF
+)"
+  CLIENT_JSON="$(cat <<EOF
+          {
+            "id": "${CLIENT_UUID}",
+            "flow": "xtls-rprx-vision"
+          }
+EOF
+)"
+fi
+
 cat > "${CONFIG_FILE}" <<EOF
 {
   "log": {
@@ -138,15 +199,12 @@ cat > "${CONFIG_FILE}" <<EOF
       "protocol": "vless",
       "settings": {
         "clients": [
-          {
-            "id": "${CLIENT_UUID}",
-            "flow": "xtls-rprx-vision"
-          }
+${CLIENT_JSON}
         ],
         "decryption": "none"
       },
       "streamSettings": {
-        "network": "tcp",
+${STREAM_NETWORK_JSON}
         "security": "reality",
         "realitySettings": {
           "show": false,
@@ -197,9 +255,12 @@ UUID=${CLIENT_UUID}
 PUBLIC_KEY=${PUBLIC_KEY}
 SHORT_ID=${SHORT_ID}
 SNI=${SNI}
-FLOW=xtls-rprx-vision
+NETWORK=${NETWORK}
+FLOW=${FLOW}
 FINGERPRINT=${FINGERPRINT}
 SPIDER_X=${SPIDER_X}
+XHTTP_PATH=${XHTTP_PATH}
+XHTTP_MODE=${XHTTP_MODE}
 EOF
 
 chmod 640 "${CONFIG_FILE}"
@@ -238,7 +299,13 @@ if ! systemctl restart xray; then
 fi
 systemctl --no-pager --full status xray || true
 
-VLESS_URI="vless://${CLIENT_UUID}@${SERVER_IP}:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=${FINGERPRINT}&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&spx=%2F&type=tcp#VLESS-Reality-RU"
+SPX_ENC="$(printf '%s' "${SPIDER_X:-/}" | sed 's|/|%2F|g')"
+PATH_ENC="$(printf '%s' "${XHTTP_PATH}" | sed 's|/|%2F|g')"
+if [[ "${NETWORK}" == "xhttp" ]]; then
+  VLESS_URI="vless://${CLIENT_UUID}@${SERVER_IP}:${PORT}?encryption=none&security=reality&sni=${SNI}&fp=${FINGERPRINT}&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&spx=${SPX_ENC}&type=xhttp&path=${PATH_ENC}&mode=${XHTTP_MODE}#VLESS-XHTTP-Reality"
+else
+  VLESS_URI="vless://${CLIENT_UUID}@${SERVER_IP}:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=${FINGERPRINT}&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&spx=${SPX_ENC}&type=tcp#VLESS-Reality"
+fi
 
 echo ""
 echo "=========================================="
@@ -250,7 +317,14 @@ echo "UUID:        ${CLIENT_UUID}"
 echo "Public key:  ${PUBLIC_KEY}"
 echo "Short ID:    ${SHORT_ID}  (также поддерживается пустой)"
 echo "SNI:         ${SNI}"
-echo "Flow:        xtls-rprx-vision"
+echo "Network:     ${NETWORK}"
+if [[ "${NETWORK}" == "xhttp" ]]; then
+  echo "XHTTP path:  ${XHTTP_PATH}"
+  echo "XHTTP mode:  ${XHTTP_MODE}"
+  echo "Flow:        (пусто, для XHTTP не нужен)"
+else
+  echo "Flow:        xtls-rprx-vision"
+fi
 echo "Fingerprint: ${FINGERPRINT}"
 echo ""
 echo "Клиентская ссылка (v2rayN / Nekoray / Hiddify):"
@@ -269,8 +343,12 @@ if [[ "${PROFILE}" == "ru" ]]; then
   echo "=========================================="
   echo " Рекомендации для клиентов из РФ"
   echo "=========================================="
-  echo "1. В v2rayN включите: Параметры → Fragment → tlshello"
-  echo "   (length 100-200, interval 10-20) — обход лимита ~16 KB на TCP."
+  if [[ "${NETWORK}" == "tcp" ]]; then
+    echo "1. В v2rayN включите: Параметры → Fragment → tlshello"
+    echo "   (length 100-200, interval 10-20) — обход лимита ~16 KB на TCP."
+  else
+    echo "1. Для XHTTP Fragment обычно не нужен; проверьте mode=auto."
+  fi
   echo "2. Используйте TUN Mode, fingerprint chrome."
   echo "3. Избегайте VPS у Hetzner/DO/OVH — часто в «чёрных» списках."
   echo "   Лучше: Турция, Казахстан, Финляндия, менее известные DC."

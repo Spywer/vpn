@@ -55,6 +55,14 @@ systemctl restart xray
 systemctl --no-pager status xray
 
 PORT="$(jq -r '.inbounds[0].port' "${CONFIG_FILE}")"
+NETWORK="$(jq -r '.inbounds[0].streamSettings.network // "tcp"' "${CONFIG_FILE}")"
+XHTTP_PATH="$(jq -r '.inbounds[0].streamSettings.xhttpSettings.path // empty' "${CONFIG_FILE}")"
+XHTTP_MODE="$(jq -r '.inbounds[0].streamSettings.xhttpSettings.mode // "auto"' "${CONFIG_FILE}")"
+XHTTP_MODE="${XHTTP_MODE:-auto}"
+if [[ -f "${ENV_FILE}" ]]; then
+  # shellcheck disable=SC1090
+  source "${ENV_FILE}"
+fi
 if [[ -f "${CONFIG_DIR}/install.env" ]]; then
   # shellcheck disable=SC1091
   source "${CONFIG_DIR}/install.env"
@@ -66,7 +74,13 @@ UUID="$(jq -r '.inbounds[0].settings.clients[0].id' "${CONFIG_FILE}")"
 SNI="$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "${CONFIG_FILE}")"
 SHORT_ID="$(jq -r '.inbounds[0].streamSettings.realitySettings.shortIds[] | select(. != "")' "${CONFIG_FILE}" | head -1)"
 SERVER_IP="$(curl -4 -fsS ifconfig.me 2>/dev/null || curl -4 -fsS icanhazip.com 2>/dev/null || hostname -I | awk '{print $1}')"
+SPX_ENC="$(printf '%s' "${SPIDER_X:-/}" | sed 's|/|%2F|g')"
+PATH_ENC="$(printf '%s' "${XHTTP_PATH:-/}" | sed 's|/|%2F|g')"
 
 echo ""
 echo "Клиентская ссылка:"
-echo "vless://${UUID}@${SERVER_IP}:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&spx=%2F&type=tcp#VLESS-Reality-RU"
+if [[ "${NETWORK}" == "xhttp" ]]; then
+  echo "vless://${UUID}@${SERVER_IP}:${PORT}?encryption=none&security=reality&sni=${SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&spx=${SPX_ENC}&type=xhttp&path=${PATH_ENC}&mode=${XHTTP_MODE}#VLESS-XHTTP-Reality"
+else
+  echo "vless://${UUID}@${SERVER_IP}:${PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&spx=${SPX_ENC}&type=tcp#VLESS-Reality"
+fi
